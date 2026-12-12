@@ -739,7 +739,7 @@ def plot_spectrum(data, uri):
     for w, f in segs:
         f = np.where(f > 0, f, np.nan)
         o = np.argsort(w)
-        fig.add_trace(go.Scattergl(x=w[o], y=f[o], mode='lines', line=dict(color=SEQ[10], width=1),
+        fig.add_trace(go.Scatter(x=w[o], y=f[o], mode='lines', line=dict(color=SEQ[10], width=1),
                                    showlegend=False, hovertemplate='%{x:.2f} Å<br>%{y:.4g}<extra></extra>'))
     allf = np.concatenate([s[1] for s in segs])
     allf = allf[np.isfinite(allf) & (allf > 0)]
