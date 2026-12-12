@@ -55,7 +55,12 @@ def setting(key, default):
         return default
 
 
-DATA = setting('APOGEE_DATA', str(HERE / 'parquet')).rstrip('/')
+# Local tables in ./parquet/<version>/explorer/ if any exist (a local run), else the SAS:
+# a deployed app needs no settings, and every visitor gets the SAS login screen.
+LOCAL_DATA = HERE / 'parquet'
+SAS_DATA = 'https://data.sdss5.org/sas/sdsswork/mwm/apogee/spectro/redux'
+DATA = setting('APOGEE_DATA', str(LOCAL_DATA) if any(LOCAL_DATA.glob('*/explorer/*.parquet'))
+               else SAS_DATA).strip().rstrip('/')
 CANDIDATE_VERSIONS = [v.strip() for v in setting('APOGEE_VERSIONS', 'daily,1.6').split(',')
                       if v.strip()]
 REMOTE = DATA.startswith(('http://', 'https://'))
@@ -151,24 +156,25 @@ def check_login(user, password):
 
 def login_form(where):
     with where.form('login', clear_on_submit=True):
-        st.markdown('**SDSS SAS login**')
-        st.caption('Your SDSS-V collaboration username and password for data.sdss5.org. '
-                   'They are kept only in this browser session and sent only to the SAS.')
-        user = st.text_input('Username', autocomplete='username')
-        pw = st.text_input('Password', type='password', autocomplete='current-password')
-        if st.form_submit_button('Log in'):
+        st.markdown('**SDSS-V authentication**')
+        user = st.text_input('SDSS-V wiki username', autocomplete='username')
+        pw = st.text_input('SDSS-V wiki password', type='password', autocomplete='current-password')
+        if st.form_submit_button('Log in', type='primary'):
             ok, code = check_login(user, pw)
             if ok:
                 st.session_state['auth'] = (user, pw)
                 st.session_state.pop('con', None)
                 st.rerun()
-            st.error('Login failed (wrong username or password).' if code == 401
-                     else f'Login failed ({code}).')
+            st.error('The SAS rejected that username or password. Use your SDSS-V wiki login.'
+                     if code == 401 else f'Login failed ({code}).')
 
 
 if REQUIRE_LOGIN and not auth():
     st.title('APOGEE DRP explorer')
-    st.write('This app reads proprietary SDSS-V APOGEE data from the SAS. Log in to continue.')
+    st.write('The APOGEE DRP catalogs and spectra are proprietary SDSS-V data on the Science '
+             'Archive Server. Enter your **SDSS-V authentication** (wiki username and password) '
+             'to continue. They are checked against the SAS and kept only for this browser '
+             'session: they are not stored, logged or shared with other users.')
     login_form(st.columns([1, 1])[0])
     st.stop()
 

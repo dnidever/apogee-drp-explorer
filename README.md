@@ -72,8 +72,8 @@ python -m venv --system-site-packages .venv && .venv/bin/pip install -r requirem
 .venv/bin/streamlit run app.py
 ```
 
-By default the app reads `parquet/<version>/explorer/` next to `app.py`, with no login. To
-read the tables on the SAS instead, set `APOGEE_DATA` (below). Spectra always come from the
+If `parquet/<version>/explorer/` next to `app.py` holds tables, the app reads them, with no
+login. Otherwise it reads the SAS and asks for your SDSS-V login, as on the deployed app. Spectra always come from the
 SAS: locally the app uses your `~/.netrc` entry for `data.sdss5.org` if there is one,
 otherwise use the "SAS login" box in the sidebar.
 
@@ -84,7 +84,7 @@ Set these as environment variables, or as keys in `.streamlit/secrets.toml` (the
 
 | setting | default | meaning |
 |---|---|---|
-| `APOGEE_DATA` | `./parquet` | base directory or HTTPS URL of the reductions; tables are read from `<APOGEE_DATA>/<version>/explorer/`. On the SAS: `https://data.sdss5.org/sas/sdsswork/mwm/apogee/spectro/redux` |
+| `APOGEE_DATA` | `./parquet` if it holds any `<version>/explorer/*.parquet`, else the SAS | base directory or HTTPS URL of the reductions; tables are read from `<APOGEE_DATA>/<version>/explorer/`. On the SAS: `https://data.sdss5.org/sas/sdsswork/mwm/apogee/spectro/redux` |
 | `APOGEE_VERSIONS` | `daily,1.6` | versions offered in the menu, in order; versions without explorer tables are left out |
 | `APOGEE_SAS_URL` | `https://data.sdss5.org/sas/sdsswork/mwm/` | base of the catalogs' `uri` column (apStar/apVisit paths) |
 | `APOGEE_REQUIRE_LOGIN` | `1` if `APOGEE_DATA` is a URL, else `0` | ask for the SAS login before anything loads |
@@ -96,15 +96,11 @@ Set these as environment variables, or as keys in `.streamlit/secrets.toml` (the
 
 1. This repository contains no data and no credentials, so it can be public.
 2. Create the app on share.streamlit.io from this repository, with `app.py` as the
-   entry point (it picks up `requirements.txt`), and add to its Secrets:
-   ```toml
-   APOGEE_DATA = "https://data.sdss5.org/sas/sdsswork/mwm/apogee/spectro/redux"
-   APOGEE_VERSIONS = "daily"
-   ```
-   (Add `1.6` to `APOGEE_VERSIONS` once `1.6/explorer/` exists; that directory belongs to
-   `sdssadmin`.)
-3. Visitors see a login form. They enter their own SDSS-V SAS username and password; the app
-   checks them against a version's `explorer/meta.json` on the SAS and only then shows anything.
+   entry point (it picks up `requirements.txt`). No secrets are needed: with no local
+   tables, the app reads the SAS (`https://data.sdss5.org/sas/sdsswork/mwm/apogee/spectro/redux`).
+3. Every visitor sees a login screen asking for their SDSS-V authentication (wiki username
+   and password). The app checks it against a version's `explorer/meta.json` on the SAS and
+   only then shows anything. Versions without explorer tables (for now `1.6`) are left out.
 
 How the login is handled:
 - The username and password are kept only in that browser session's memory
