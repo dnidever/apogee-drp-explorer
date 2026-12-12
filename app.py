@@ -6,9 +6,13 @@ Run:
     streamlit run app.py
 
 Environment variables (or the same keys in .streamlit/secrets.toml):
-    APOGEE_DATA          Parquet base directory or HTTPS URL; holds versions.json, flags.csv
-                         and <version>/allstar.parquet, <version>/allvisit.parquet
+    APOGEE_DATA          base directory or HTTPS URL of the DRP reductions; each version's
+                         tables are read from <APOGEE_DATA>/<version>/explorer/
+                         (allstar.parquet, allvisit.parquet, flags.csv, meta.json).
+                         On the SAS: https://data.sdss5.org/sas/sdsswork/mwm/apogee/spectro/redux
                          (default: ./parquet, next to this file)
+    APOGEE_VERSIONS      comma-separated versions offered in the menu, in order; those with
+                         no explorer/ tables are left out (default: daily,1.6)
     APOGEE_SAS_URL       base URL that the catalogs' `uri` column is relative to
                          (default: https://data.sdss5.org/sas/sdsswork/mwm/)
     APOGEE_REQUIRE_LOGIN "1" asks for the SDSS SAS username/password before anything loads;
@@ -25,7 +29,6 @@ written to disk or logged.
 """
 import base64
 import io
-import json
 import os
 import zipfile
 from pathlib import Path
@@ -53,6 +56,8 @@ def setting(key, default):
 
 
 DATA = setting('APOGEE_DATA', str(HERE / 'parquet')).rstrip('/')
+CANDIDATE_VERSIONS = [v.strip() for v in setting('APOGEE_VERSIONS', 'daily,1.6').split(',')
+                      if v.strip()]
 REMOTE = DATA.startswith(('http://', 'https://'))
 SAS_URL = setting('APOGEE_SAS_URL', 'https://data.sdss5.org/sas/sdsswork/mwm/').rstrip('/') + '/'
 REQUIRE_LOGIN = setting('APOGEE_REQUIRE_LOGIN', '1' if REMOTE else '0') == '1'
@@ -103,13 +108,43 @@ def auth():
     return st.session_state.get('auth')
 
 
+def netrc_auth(host):
+    """(login, password) from ~/.netrc for host, local runs only (never when a login is
+    required, as on a shared server)."""
+    if REQUIRE_LOGIN or not host:
+        return None
+    import netrc
+    try:
+        a = netrc.netrc().authenticators(host)
+    except (OSError, netrc.NetrcParseError):
+        return None
+    return (a[0], a[2]) if a else None
+
+
+def netrc_ok():
+    """Local runs only: ~/.netrc has an entry for the SAS host (requests then uses it)."""
+    return netrc_auth(urlparse(SAS_URL).hostname) is not None
+
+
+def sas_access():
+    """True if spectra can be fetched: a login in this session, or a local ~/.netrc."""
+    return bool(auth()) or netrc_ok()
+
+
 def check_login(user, password):
     """True if the SAS accepts these credentials (HTTP basic auth)."""
-    url = f'{DATA}/versions.json' if REMOTE else SAS_URL
+    # Any version's meta.json will do; locally, check against the SAS itself.
+    urls = ([f'{DATA}/{v}/explorer/meta.json' for v in CANDIDATE_VERSIONS] if REMOTE
+            else [SAS_URL])
+    code = None
     try:
-        r = requests.get(url, auth=(user, password), timeout=20, stream=True)
-        r.close()
-        return r.status_code == 200, r.status_code
+        for url in urls:
+            r = requests.get(url, auth=(user, password), timeout=20, stream=True)
+            r.close()
+            code = r.status_code
+            if code in (200, 401, 403):
+                break
+        return code == 200, code
     except requests.RequestException as e:
         return False, str(e)
 
@@ -154,10 +189,11 @@ def connection():
         con = duckdb.connect()
         if REMOTE:
             con.execute('INSTALL httpfs; LOAD httpfs;')
-            if auth():
-                u = urlparse(DATA)
+            u = urlparse(DATA)
+            cred = auth() or netrc_auth(u.hostname)
+            if cred:
                 con.execute(f"CREATE SECRET sas (TYPE http, SCOPE {sql_str(f'{u.scheme}://{u.netloc}')}, "
-                            f"EXTRA_HTTP_HEADERS MAP {{'Authorization': {sql_str(basic_header(auth()))}}})")
+                            f"EXTRA_HTTP_HEADERS MAP {{'Authorization': {sql_str(basic_header(cred))}}})")
         st.session_state['con'] = con
     return con
 
@@ -194,21 +230,24 @@ def _fetch_file(url):
 
 
 def fetch_file(url):
-    if not auth():
+    if not sas_access():
         raise PermissionError('Log in to the SAS (sidebar) to fetch spectra.')
     return _fetch_file(url)
 
 
-def versions():
-    return json.loads(read_small(f'{DATA}/versions.json'))
-
-
-def flag_table():
-    return pd.read_csv(io.BytesIO(read_small(f'{DATA}/flags.csv')))
+def version_dir(version):
+    return f'{DATA}/{version}/explorer'
 
 
 def table_file(version, kind):
-    return f'{DATA}/{version}/{kind}.parquet'
+    return f'{version_dir(version)}/{kind}.parquet'
+
+
+def flag_table(version):
+    try:
+        return pd.read_csv(io.BytesIO(read_small(f'{version_dir(version)}/flags.csv')))
+    except Exception:  # noqa: BLE001 - no bit table: the Flags tab just says so
+        return pd.DataFrame(columns=['bit', 'name', 'level', 'description'])
 
 
 @st.cache_data
@@ -239,32 +278,33 @@ def fmt(x):
 
 
 # --- sidebar: version, table and the selection ----------------------------------------------
-try:
-    VERSIONS = versions()
-    FLAGS = flag_table()
-except Exception as e:  # noqa: BLE001 - show any load failure to the user
-    st.error(f'Could not read the catalog index `{DATA}/versions.json`.')
+VERSIONS = [v for v in CANDIDATE_VERSIONS
+            if exists(table_file(v, 'allstar')) or exists(table_file(v, 'allvisit'))]
+if not VERSIONS:
+    looked = ', '.join(f'`{version_dir(v)}/`' for v in CANDIDATE_VERSIONS)
+    st.error(f'No explorer tables found. Looked in {looked}.')
     if not REMOTE:
         st.markdown(
-            '**The app has no data source configured.** The Parquet catalogs are not stored in '
-            'the git repository. Set `APOGEE_DATA` to the HTTPS URL of the Parquet directory on '
-            'the SAS; on Streamlit Community Cloud this goes under *App settings → Secrets*:')
-        st.code('APOGEE_DATA = "https://data.sdss5.org/sas/sdsswork/mwm/<path>/parquet"',
+            '**The app has no data source configured.** The Parquet tables are not stored in '
+            'the git repository. Set `APOGEE_DATA` to the SAS URL of the DRP reductions; on '
+            'Streamlit Community Cloud this goes under *App settings → Secrets*:')
+        st.code('APOGEE_DATA = "https://data.sdss5.org/sas/sdsswork/mwm/apogee/spectro/redux"',
                 language='toml')
-        st.markdown('Running locally, you can instead build the catalogs into `parquet/` next '
-                    'to `app.py` with `make_apogee_parquet.py` (see the README).')
+        st.markdown('Running locally, you can instead build the tables into '
+                    '`parquet/<version>/explorer/` next to `app.py` with '
+                    '`make_apogee_parquet.py` (see the README).')
     else:
-        st.markdown('Check that `APOGEE_DATA` is the URL of the directory holding '
-                    '`versions.json`, `flags.csv` and one folder per version, and that the '
-                    'files are readable there.')
-    with st.expander('Details'):
-        st.code(str(e))
+        st.markdown('Check that `APOGEE_DATA` is the URL of the reduction directory (the one '
+                    'holding `daily/`, `1.6/`, …), that `APOGEE_VERSIONS` names the versions, '
+                    'and that each has `explorer/allstar.parquet` and/or '
+                    '`explorer/allvisit.parquet`.')
     st.stop()
 
 sb = st.sidebar
 sb.title('APOGEE DRP explorer')
 c1, c2 = sb.columns(2)
 version = c1.selectbox('Version', VERSIONS)
+FLAGS = flag_table(version)
 kind_label = c2.radio('Table', ['allStar', 'allVisit'], horizontal=False)
 kind = kind_label.lower()
 PATH = table_file(version, kind)
@@ -379,7 +419,9 @@ if REMOTE or REQUIRE_LOGIN:
             st.rerun()
 else:
     with sb.expander('SAS login (for spectra)', expanded=False):
-        if auth():
+        if netrc_ok() and not auth():
+            st.write(f'Using your ~/.netrc entry for {urlparse(SAS_URL).hostname}.')
+        elif auth():
             st.write(f'Logged in as **{auth()[0]}**.')
             if st.button('Log out'):
                 st.session_state.pop('auth', None)
@@ -680,6 +722,9 @@ def plot_spectrum(data, uri):
         else:  # apVisit: HDU1 flux (3, npix), HDU4 wavelength (3, npix)
             flux, wave = h[1].data, h[4].data
             segs = [(wave[i], flux[i]) for i in range(flux.shape[0])]
+        # FITS data are big-endian; Plotly's JSON encoder needs native-order float arrays
+        segs = [(np.asarray(w, dtype=np.float64), np.asarray(f, dtype=np.float64))
+                for w, f in segs]
     fig = go.Figure()
     for w, f in segs:
         f = np.where(f > 0, f, np.nan)
@@ -761,7 +806,7 @@ with tabs[4]:
             uri = dict(files)[lab]
             url = spectrum_url(uri)
             st.caption(url)
-            if not auth():
+            if not sas_access():
                 st.info('Log in to the SAS in the sidebar to view and download spectra.')
             elif st.toggle('Show spectrum', key='specshow'):
                 try:
@@ -820,8 +865,8 @@ with tabs[5]:
             txt = '\n'.join(spectrum_url(x) for x in u.uri) + '\n'
             prepared['urls'] = (f'Download {len(u):,} URLs', txt, f'{what}-{version}_urls.txt',
                                 'text/plain')
-        if c2.button(f'Prepare zip (first {ZIP_LIMIT})', disabled=not auth(),
-                     help=None if auth() else 'Log in to the SAS first.'):
+        if c2.button(f'Prepare zip (first {ZIP_LIMIT})', disabled=not sas_access(),
+                     help=None if sas_access() else 'Log in to the SAS first.'):
             u = connection().cursor().execute(
                 f'SELECT uri FROM {FROM} WHERE {WHERE} AND uri IS NOT NULL LIMIT {ZIP_LIMIT}').df()
             buf = io.BytesIO()
@@ -861,7 +906,7 @@ with tabs[5]:
             '\n"""\ndf = con.sql(sql).df()   # pandas DataFrame', language='python',
             wrap_lines=True)
     st.caption('Flag bits are BOOLEAN columns named <flag>_<bit>, e.g. starflag_rv_fail; '
-               'the bit table is flags.csv next to versions.json.')
+               f'the bit table is {version_dir(version)}/flags.csv.')
 
 
 # --- SQL ---------------------------------------------------------------------------------------

@@ -5,25 +5,29 @@ into Parquet files that the APOGEE explorer app (app.py) reads with DuckDB.
 
 Usage:
     python make_apogee_parquet.py VERSION --allstar FILE [FILE ...] --allvisit FILE [FILE ...]
-                                  [--outdir parquet]
+                                  --outdir DIR
 
-    VERSION   reduction label as shown in the app, e.g. daily or 1.6
+    VERSION   reduction version, e.g. daily or 1.6 (recorded in the output metadata)
     --allstar / --allvisit
               one or more FITS files; several files (e.g. the per-telescope
               allStar-daily-apo25m.fits and allStar-daily-lco25m.fits) are concatenated
+    --outdir  output directory; by convention <redux>/<VERSION>/explorer, which is where
+              the app looks (default: parquet/<VERSION>/explorer next to this script)
 
-Example (at Utah):
+Example (at Utah; the pipeline can run the same after its summary step):
+    R=$APOGEE_REDUX
     python make_apogee_parquet.py 1.6 \\
-        --allstar  $APOGEE_REDUX/1.6/summary/allStar-1.6.fits \\
-        --allvisit $APOGEE_REDUX/1.6/summary/allVisit-1.6.fits --outdir parquet
+        --allstar  $R/1.6/summary/allStar-1.6-apo25m.fits  $R/1.6/summary/allStar-1.6-lco25m.fits \\
+        --allvisit $R/1.6/summary/allVisit-1.6-apo25m.fits $R/1.6/summary/allVisit-1.6-lco25m.fits \\
+        --outdir   $R/1.6/explorer
 
-Output, per version:
-    outdir/<VERSION>/allstar.parquet    one row per star+telescope, sorted by apogee_id
-    outdir/<VERSION>/allvisit.parquet   one row per visit, sorted by apogee_id, mjd
-    outdir/<VERSION>/meta.json          source files, row counts, creation time
-and, shared by all versions:
-    outdir/flags.csv                    STARFLAG/VISITFLAG bit table (bit, name, level, description)
-    outdir/versions.json                list of versions present in outdir (the app's menu)
+Output, in outdir:
+    allstar.parquet    one row per star+telescope, sorted by apogee_id
+    allvisit.parquet   one row per visit, sorted by apogee_id, mjd
+    flags.csv          STARFLAG/VISITFLAG bit table (bit, name, level, description)
+    meta.json          version, source files, row counts, creation time
+Each FITS file is converted on its own (memory-mapped) into outdir/_parts/, and the parts
+are then merged and sorted, so memory use stays well below the size of the FITS files.
 
 What the conversion does:
   * column names are lower-case (they already are in the SDSS-V DRP files)
@@ -100,7 +104,11 @@ def column_to_arrow(name, x):
         return pa.FixedSizeListArray.from_arrays(pa.array(flat.ravel()), flat.shape[1])
     kind = x.dtype.kind
     if kind in 'SU':
-        a = pc.utf8_trim_whitespace(pa.array(x.astype(str)))
+        # FITS strings are fixed-width bytes padded with blanks/NULs (up to ~300 chars).
+        # Go bytes -> Arrow directly: converting to numpy unicode first would take 4 bytes
+        # per padded character, several GB for a wide allVisit column.
+        a = pa.array(x, type=pa.binary()).cast(pa.string()) if kind == 'S' else pa.array(x)
+        a = pc.utf8_trim(a, characters=' \x00')
         a = pc.if_else(pc.equal(a, ''), pa.scalar(None, pa.string()), a)
         return a.dictionary_encode() if name in DICT_STRINGS else a
     if kind == 'f':
@@ -120,22 +128,34 @@ def column_to_arrow(name, x):
     raise TypeError(f'{name}: unsupported dtype {x.dtype}')
 
 
-def read_fits(files):
-    """Concatenate HDU 1 of several FITS tables into one Arrow table."""
-    tables = []
-    for f in files:
-        t0 = time.time()
-        data = fits.getdata(f, 1)
-        cols = {}
-        for c in data.columns.names:
-            cols[c.lower()] = column_to_arrow(c.lower(), data[c])
-        tables.append(pa.table(cols))
-        print(f'  read {f}: {len(data):,} rows, {len(cols)} columns, {time.time() - t0:.0f}s',
-              flush=True)
+def fits_to_part(fitsfile, kind, part):
+    """Convert one FITS table (HDU 1) to an unsorted Parquet 'part' file.
+
+    The FITS file is memory-mapped and converted column by column, so memory use stays
+    well below the file size. Parts of one table are merged and sorted by merge_parts().
+    """
+    t0 = time.time()
+    with fits.open(fitsfile, memmap=True) as h:
+        data = h[1].data
+        cols = {c.lower(): column_to_arrow(c.lower(), data[c]) for c in data.columns.names}
+        n = len(data)
         del data
-    if len(tables) == 1:
-        return tables[0]
-    return pa.concat_tables(tables, promote_options='permissive').unify_dictionaries()
+    t = add_flag_bits(pa.table(cols), kind)
+    del cols
+    pq.write_table(t, part, compression='zstd', row_group_size=100_000)
+    print(f'  {os.path.basename(fitsfile)}: {n:,} rows, {t.num_columns} columns, '
+          f'{time.time() - t0:.0f}s', flush=True)
+
+
+def merge_parts(parts, kind, version, out, source_files):
+    """Concatenate part files, sort, and write the final table. Returns (nrows, ncols)."""
+    t = pa.concat_tables([pq.read_table(p) for p in parts],
+                         promote_options='permissive').unify_dictionaries()
+    t = sort_table(t, kind)
+    t = t.replace_schema_metadata({'version': version, 'kind': kind,
+                                   'source_files': ','.join(map(os.path.basename, source_files))})
+    pq.write_table(t, out, compression='zstd', row_group_size=100_000)
+    return t.num_rows, t.num_columns
 
 
 def add_flag_bits(table, kind):
@@ -164,43 +184,58 @@ def sort_table(table, kind):
     return table.take(pc.sort_indices(sk, sort_keys=keys))
 
 
-def convert(version, allstar, allvisit, outdir):
-    vdir = os.path.join(outdir, version)
-    os.makedirs(vdir, exist_ok=True)
-    meta = dict(version=version, created=datetime.datetime.now().isoformat(timespec='seconds'))
-    for kind, files in (('allstar', allstar), ('allvisit', allvisit)):
-        if not files:
-            continue
-        print(f'{kind}:', flush=True)
-        t = read_fits(files)
-        t = add_flag_bits(t, kind)
-        t = sort_table(t, kind)
-        t = t.replace_schema_metadata({'version': version, 'kind': kind,
-                                       'source_files': ','.join(map(os.path.basename, files))})
-        out = os.path.join(vdir, f'{kind}.parquet')
-        pq.write_table(t, out, compression='zstd', row_group_size=100_000)
-        meta[kind] = dict(source_files=[os.path.abspath(f) for f in files], nrows=t.num_rows,
-                          ncols=t.num_columns, bytes=os.path.getsize(out))
-        print(f'  wrote {out}: {t.num_rows:,} rows, {t.num_columns} columns, '
-              f'{os.path.getsize(out) / 1e6:.0f} MB', flush=True)
-    with open(os.path.join(vdir, 'meta.json'), 'w') as f:
-        json.dump(meta, f, indent=1)
+def part_path(outdir, kind, fitsfile):
+    d = os.path.join(outdir, '_parts')
+    os.makedirs(d, exist_ok=True)
+    return os.path.join(d, f'{kind}__{os.path.basename(fitsfile)}.parquet')
 
-    # shared files: flag table and the list of versions
+
+def finish_table(version, kind, files, outdir):
+    """Merge the parts of one table (one per FITS file) into outdir/<kind>.parquet.
+
+    The table is written under a temporary name and renamed into place, so a reader
+    (the app) never sees a half-written file when the pipeline regenerates it.
+    """
+    parts = [part_path(outdir, kind, f) for f in files]
+    out = os.path.join(outdir, f'{kind}.parquet')
+    tmp = out + '.tmp'
+    nrows, ncols = merge_parts(parts, kind, version, tmp, files)
+    os.replace(tmp, out)
+    for p in parts:
+        os.remove(p)
+    if not os.listdir(os.path.dirname(parts[0])):
+        os.rmdir(os.path.dirname(parts[0]))
+    print(f'  wrote {out}: {nrows:,} rows, {ncols} columns, {os.path.getsize(out) / 1e6:.0f} MB',
+          flush=True)
+    mfile = os.path.join(outdir, 'meta.json')
+    meta = json.load(open(mfile)) if os.path.exists(mfile) else {}
+    meta['version'] = version
+    meta['created'] = datetime.datetime.now().isoformat(timespec='seconds')
+    meta[kind] = dict(source_files=[os.path.abspath(f) for f in files], nrows=nrows,
+                      ncols=ncols, bytes=os.path.getsize(out))
+    with open(mfile + '.tmp', 'w') as f:
+        json.dump(meta, f, indent=1)
+    os.replace(mfile + '.tmp', mfile)
+
+
+def write_flags(outdir):
+    """The STARFLAG/VISITFLAG bit table, next to the tables that use it."""
     rows = ['bit,name,level,description'] + [f'{b},{n},{lv},"{d}"' for b, (n, lv, d)
                                              in enumerate(STARFLAG) if n]
     with open(os.path.join(outdir, 'flags.csv'), 'w') as f:
         f.write('\n'.join(rows) + '\n')
-    vfile = os.path.join(outdir, 'versions.json')
-    versions = json.load(open(vfile)) if os.path.exists(vfile) else []
-    if version not in versions:
-        versions.append(version)
-    # 'daily' first, then numbered versions newest first
-    versions.sort(key=lambda v: (v != 'daily', [-float(p) if p.isdigit() else 0
-                                                for p in v.split('.')]))
-    with open(vfile, 'w') as f:
-        json.dump(versions, f)
-    print('versions:', versions)
+
+
+def convert(version, allstar, allvisit, outdir):
+    os.makedirs(outdir, exist_ok=True)
+    for kind, files in (('allstar', allstar), ('allvisit', allvisit)):
+        if not files:
+            continue
+        print(f'{kind}:', flush=True)
+        for f in files:
+            fits_to_part(f, kind, part_path(outdir, kind, f))
+        finish_table(version, kind, files, outdir)
+    write_flags(outdir)
 
 
 if __name__ == '__main__':
@@ -209,9 +244,10 @@ if __name__ == '__main__':
     p.add_argument('version')
     p.add_argument('--allstar', nargs='+', default=[])
     p.add_argument('--allvisit', nargs='+', default=[])
-    p.add_argument('--outdir', default=os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                                     'parquet'))
+    p.add_argument('--outdir', help='default: parquet/<version>/explorer next to this script')
     a = p.parse_args()
     if not (a.allstar or a.allvisit):
         p.error('give --allstar and/or --allvisit')
-    convert(a.version, a.allstar, a.allvisit, a.outdir)
+    outdir = a.outdir or os.path.join(os.path.dirname(os.path.abspath(__file__)), 'parquet',
+                                      a.version, 'explorer')
+    convert(a.version, a.allstar, a.allvisit, outdir)

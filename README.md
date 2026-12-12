@@ -14,48 +14,56 @@ columns and row groups a query needs.
 make_apogee_parquet.py   FITS allStar/allVisit -> Parquet (run where the FITS files are)
 app.py                   the Streamlit app
 requirements.txt         its Python dependencies
-parquet/                 converter output (not in git; served from the SAS)
 ```
 
-## Build the Parquet catalogs
+The Parquet tables are not in git. Each reduction version keeps its own next to its
+summary files, in `<redux>/<version>/explorer/`, and the app reads them from there over
+the SAS, e.g. `https://data.sdss5.org/sas/sdsswork/mwm/apogee/spectro/redux/daily/explorer/`.
 
-Run the converter once per version, wherever the FITS summary files are (e.g. at Utah):
+## Build the Parquet tables
+
+Run the converter where the FITS summary files are (at Utah), once per version, e.g. after
+the pipeline's summary step:
 
 ```bash
-python make_apogee_parquet.py 1.6 \
-    --allstar  $APOGEE_REDUX/1.6/summary/allStar-1.6.fits \
-    --allvisit $APOGEE_REDUX/1.6/summary/allVisit-1.6.fits --outdir parquet
+R=/uufs/chpc.utah.edu/common/home/sdss50/sdsswork/mwm/apogee/spectro/redux
 python make_apogee_parquet.py daily \
-    --allstar  $APOGEE_REDUX/daily/summary/allStar-daily-apo25m.fits \
-               $APOGEE_REDUX/daily/summary/allStar-daily-lco25m.fits \
-    --allvisit $APOGEE_REDUX/daily/summary/allVisit-daily-apo25m.fits \
-               $APOGEE_REDUX/daily/summary/allVisit-daily-lco25m.fits --outdir parquet
+    --allstar  $R/daily/summary/allStar-daily-apo25m.fits  $R/daily/summary/allStar-daily-lco25m.fits \
+    --allvisit $R/daily/summary/allVisit-daily-apo25m.fits $R/daily/summary/allVisit-daily-lco25m.fits \
+    --outdir   $R/daily/explorer
 ```
 
-(Use whatever the summary file names are for that version; several files are combined.)
-Output:
+The per-telescope files are combined into one table. Output in `--outdir`:
 
 ```
-parquet/versions.json            versions shown in the app's menu (updated on each run)
-parquet/flags.csv                STARFLAG/VISITFLAG bits: bit, name, level, description
-parquet/<version>/allstar.parquet
-parquet/<version>/allvisit.parquet
-parquet/<version>/meta.json      source files, row counts, creation time
+allstar.parquet    one row per star and telescope, sorted by apogee_id
+allvisit.parquet   one row per visit, sorted by apogee_id, mjd
+flags.csv          STARFLAG/VISITFLAG bits: bit, name, level, description
+meta.json          version, source files, row counts, creation time
 ```
+
+Each table is written under a temporary name and renamed into place, so rerunning the
+converter (e.g. nightly for `daily`) never leaves the app reading a half-written file.
 
 The conversion:
 - keeps the DRP's lower-case column names;
 - stores floats as float32, except positions, times and velocities (float64);
 - turns sentinels (≤ −9999, and 99.99 for 2MASS magnitudes) and NaN into NULL;
+- trims the blank padding of the FITS string columns (most of the FITS file size);
 - unpacks `starflag`, `andflag` and `visitflag` into one BOOLEAN column per named bit
   (`starflag_rv_fail`, `visitflag_low_snr`, …);
 - sorts rows by `apogee_id`, so one star's rows and visits sit in one row group.
 
-For the 1.4 allStar (1.57M rows) this takes about 2 minutes and gives a 411 MB file.
+It needs numpy, astropy and pyarrow (≥ 14). Each FITS file is memory-mapped and converted
+on its own, then the pieces are merged. That needs several GB of RAM for an allVisit, so run
+it at Utah rather than on a laptop. At Utah the system Python has no pyarrow; use a venv:
 
-To deploy, copy the `parquet/` directory to a SAS-visible location, for example
-`.../mwm/apogee/spectro/redux/explorer/parquet/`, served as
-`https://data.sdss5.org/sas/sdsswork/mwm/apogee/spectro/redux/explorer/parquet`.
+```bash
+python -m venv --system-site-packages venv && venv/bin/pip install "pyarrow>=14"
+```
+
+For a local copy, the default `--outdir` is `parquet/<version>/explorer/` next to the
+script, which is where the app looks when run locally.
 
 ## Run locally
 
@@ -64,8 +72,10 @@ python -m venv --system-site-packages .venv && .venv/bin/pip install -r requirem
 .venv/bin/streamlit run app.py
 ```
 
-By default the app reads `parquet/` (the converter's default output) with no login. In local mode, a "SAS login" box in the
-sidebar is needed only to view or download spectra.
+By default the app reads `parquet/<version>/explorer/` next to `app.py`, with no login. To
+read the tables on the SAS instead, set `APOGEE_DATA` (below). Spectra always come from the
+SAS: locally the app uses your `~/.netrc` entry for `data.sdss5.org` if there is one,
+otherwise use the "SAS login" box in the sidebar.
 
 ## Settings
 
@@ -74,7 +84,8 @@ Set these as environment variables, or as keys in `.streamlit/secrets.toml` (the
 
 | setting | default | meaning |
 |---|---|---|
-| `APOGEE_DATA` | `./parquet` | Parquet base directory or HTTPS URL |
+| `APOGEE_DATA` | `./parquet` | base directory or HTTPS URL of the reductions; tables are read from `<APOGEE_DATA>/<version>/explorer/`. On the SAS: `https://data.sdss5.org/sas/sdsswork/mwm/apogee/spectro/redux` |
+| `APOGEE_VERSIONS` | `daily,1.6` | versions offered in the menu, in order; versions without explorer tables are left out |
 | `APOGEE_SAS_URL` | `https://data.sdss5.org/sas/sdsswork/mwm/` | base of the catalogs' `uri` column (apStar/apVisit paths) |
 | `APOGEE_REQUIRE_LOGIN` | `1` if `APOGEE_DATA` is a URL, else `0` | ask for the SAS login before anything loads |
 | `APOGEE_ALLOW_SQL` | `0` if `APOGEE_DATA` is a URL, else `1` | free-form SQL tab and extra-condition box. Keep it off on shared servers: DuckDB SQL can read local files and URLs from the server |
@@ -87,10 +98,13 @@ Set these as environment variables, or as keys in `.streamlit/secrets.toml` (the
 2. Create the app on share.streamlit.io from this repository, with `app.py` as the
    entry point (it picks up `requirements.txt`), and add to its Secrets:
    ```toml
-   APOGEE_DATA = "https://data.sdss5.org/sas/sdsswork/mwm/apogee/spectro/redux/explorer/parquet"
+   APOGEE_DATA = "https://data.sdss5.org/sas/sdsswork/mwm/apogee/spectro/redux"
+   APOGEE_VERSIONS = "daily"
    ```
+   (Add `1.6` to `APOGEE_VERSIONS` once `1.6/explorer/` exists; that directory belongs to
+   `sdssadmin`.)
 3. Visitors see a login form. They enter their own SDSS-V SAS username and password; the app
-   checks them against `versions.json` on the SAS and only then shows anything.
+   checks them against a version's `explorer/meta.json` on the SAS and only then shows anything.
 
 How the login is handled:
 - The username and password are kept only in that browser session's memory
