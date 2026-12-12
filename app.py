@@ -243,7 +243,22 @@ try:
     VERSIONS = versions()
     FLAGS = flag_table()
 except Exception as e:  # noqa: BLE001 - show any load failure to the user
-    st.error(f'Could not read the catalog index at {DATA}: {e}')
+    st.error(f'Could not read the catalog index `{DATA}/versions.json`.')
+    if not REMOTE:
+        st.markdown(
+            '**The app has no data source configured.** The Parquet catalogs are not stored in '
+            'the git repository. Set `APOGEE_DATA` to the HTTPS URL of the Parquet directory on '
+            'the SAS; on Streamlit Community Cloud this goes under *App settings → Secrets*:')
+        st.code('APOGEE_DATA = "https://data.sdss5.org/sas/sdsswork/mwm/<path>/parquet"',
+                language='toml')
+        st.markdown('Running locally, you can instead build the catalogs into `parquet/` next '
+                    'to `app.py` with `make_apogee_parquet.py` (see the README).')
+    else:
+        st.markdown('Check that `APOGEE_DATA` is the URL of the directory holding '
+                    '`versions.json`, `flags.csv` and one folder per version, and that the '
+                    'files are readable there.')
+    with st.expander('Details'):
+        st.code(str(e))
     st.stop()
 
 sb = st.sidebar
