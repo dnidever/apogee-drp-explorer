@@ -12,8 +12,8 @@ columns and row groups a query needs.
 
 ```
 make_apogee_parquet.py   FITS allStar/allVisit -> Parquet (run where the FITS files are)
-app/app.py               the Streamlit app
-app/requirements.txt     its Python dependencies
+app.py                   the Streamlit app
+requirements.txt         its Python dependencies
 parquet/                 converter output (not in git; served from the SAS)
 ```
 
@@ -60,12 +60,11 @@ To deploy, copy the `parquet/` directory to a SAS-visible location, for example
 ## Run locally
 
 ```bash
-cd app
 python -m venv --system-site-packages .venv && .venv/bin/pip install -r requirements.txt
 .venv/bin/streamlit run app.py
 ```
 
-By default the app reads `../parquet` (the converter's default output) with no login. In local mode, a "SAS login" box in the
+By default the app reads `parquet/` (the converter's default output) with no login. In local mode, a "SAS login" box in the
 sidebar is needed only to view or download spectra.
 
 ## Settings
@@ -75,7 +74,7 @@ Set these as environment variables, or as keys in `.streamlit/secrets.toml` (the
 
 | setting | default | meaning |
 |---|---|---|
-| `APOGEE_DATA` | `../parquet` | Parquet base directory or HTTPS URL |
+| `APOGEE_DATA` | `./parquet` | Parquet base directory or HTTPS URL |
 | `APOGEE_SAS_URL` | `https://data.sdss5.org/sas/sdsswork/mwm/` | base of the catalogs' `uri` column (apStar/apVisit paths) |
 | `APOGEE_REQUIRE_LOGIN` | `1` if `APOGEE_DATA` is a URL, else `0` | ask for the SAS login before anything loads |
 | `APOGEE_ALLOW_SQL` | `0` if `APOGEE_DATA` is a URL, else `1` | free-form SQL tab and extra-condition box. Keep it off on shared servers: DuckDB SQL can read local files and URLs from the server |
@@ -85,8 +84,8 @@ Set these as environment variables, or as keys in `.streamlit/secrets.toml` (the
 ## Deploying on Streamlit Community Cloud
 
 1. This repository contains no data and no credentials, so it can be public.
-2. Create the app on share.streamlit.io from this repository, with `app/app.py` as the
-   entry point (it picks up `app/requirements.txt`), and add to its Secrets:
+2. Create the app on share.streamlit.io from this repository, with `app.py` as the
+   entry point (it picks up `requirements.txt`), and add to its Secrets:
    ```toml
    APOGEE_DATA = "https://data.sdss5.org/sas/sdsswork/mwm/apogee/spectro/redux/explorer/parquet"
    ```

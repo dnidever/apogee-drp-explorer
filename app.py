@@ -8,7 +8,7 @@ Run:
 Environment variables (or the same keys in .streamlit/secrets.toml):
     APOGEE_DATA          Parquet base directory or HTTPS URL; holds versions.json, flags.csv
                          and <version>/allstar.parquet, <version>/allvisit.parquet
-                         (default: ../parquet)
+                         (default: ./parquet, next to this file)
     APOGEE_SAS_URL       base URL that the catalogs' `uri` column is relative to
                          (default: https://data.sdss5.org/sas/sdsswork/mwm/)
     APOGEE_REQUIRE_LOGIN "1" asks for the SDSS SAS username/password before anything loads;
@@ -52,7 +52,7 @@ def setting(key, default):
         return default
 
 
-DATA = setting('APOGEE_DATA', str(HERE.parent / 'parquet')).rstrip('/')
+DATA = setting('APOGEE_DATA', str(HERE / 'parquet')).rstrip('/')
 REMOTE = DATA.startswith(('http://', 'https://'))
 SAS_URL = setting('APOGEE_SAS_URL', 'https://data.sdss5.org/sas/sdsswork/mwm/').rstrip('/') + '/'
 REQUIRE_LOGIN = setting('APOGEE_REQUIRE_LOGIN', '1' if REMOTE else '0') == '1'

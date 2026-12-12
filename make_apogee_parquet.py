@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """
 Convert APOGEE DRP summary files (allStar / allVisit FITS) for one reduction version
-into Parquet files that the APOGEE explorer app (app/app.py) reads with DuckDB.
+into Parquet files that the APOGEE explorer app (app.py) reads with DuckDB.
 
 Usage:
     python make_apogee_parquet.py VERSION --allstar FILE [FILE ...] --allvisit FILE [FILE ...]
