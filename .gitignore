@@ -1,0 +1,9 @@
+# data products (large; hosted on the SAS, not in git)
+parquet/
+fits/
+
+# local environment
+.venv/
+__pycache__/
+.streamlit/secrets.toml
+.DS_Store
