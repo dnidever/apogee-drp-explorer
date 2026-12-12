@@ -713,7 +713,11 @@ with tabs[3]:
 
 # --- stars & spectra ---------------------------------------------------------------------------
 def spectrum_url(uri):
-    return SAS_URL + uri.lstrip('/')
+    """SAS URL of an apStar/apVisit file. Some DRP rows have a clipped uri ('m/apogee/...'
+    instead of 'apogee/...'), so the path is taken from 'apogee/spectro/' on."""
+    uri = uri.lstrip('/')
+    i = uri.find('apogee/spectro/')
+    return SAS_URL + (uri[i:] if i > 0 else uri)
 
 
 def plot_spectrum(data, uri):
